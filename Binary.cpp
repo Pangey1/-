@@ -93,6 +93,7 @@ static std::string formatHex(uint64_t val) {
     }
     return std::string(tmp);
 }
+
 static std::string formatSignedHex8(int8_t val) {
     if (val < 0) {
         return "-" + formatHex(static_cast<uint8_t>(-val));
@@ -144,12 +145,15 @@ static std::string parseRM16(const std::vector<uint8_t>& buf, size_t& pos, uint8
         if (mod == 1) {
             if (pos + 1 > buf.size()) return "";
             int8_t disp = static_cast<int8_t>(buf[pos++]);
-            if (disp >= 0) mem += "+" + formatHex(static_cast<uint8_t>(disp));
+            if (disp == 0) return "";
+            if (disp > 0) mem += "+" + formatHex(static_cast<uint8_t>(disp));
             else mem += "-" + formatHex(static_cast<uint8_t>(-disp));
         } else if (mod == 2) {
             if (pos + 2 > buf.size()) return "";
+            int16_t sdisp = static_cast<int16_t>(readU16(buf, pos));
             uint16_t disp = readU16(buf, pos);
             pos += 2;
+            if (sdisp >= -128 && sdisp <= 127) return "";
             mem += "+" + formatHex(disp);
         }
         mem += "]";
@@ -210,12 +214,15 @@ static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uin
     if (mod == 1) {
         if (pos + 1 > buf.size()) return "";
         int8_t disp = static_cast<int8_t>(buf[pos++]);
-        if (disp >= 0) mem += "+" + formatHex(static_cast<uint8_t>(disp));
+        if (disp == 0) return "";
+        if (disp > 0) mem += "+" + formatHex(static_cast<uint8_t>(disp));
         else mem += "-" + formatHex(static_cast<uint8_t>(-disp));
     } else if (mod == 2) {
         if (pos + 4 > buf.size()) return "";
+        int32_t sdisp = static_cast<int32_t>(readU32(buf, pos));
         uint32_t disp = readU32(buf, pos);
         pos += 4;
+        if (sdisp >= -128 && sdisp <= 127) return "";
         mem += "+" + formatHex(disp);
     }
     mem += "]";
@@ -598,8 +605,19 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
         bool isWord = (op & 1) != 0;
         if (!isWord && (prefix66 || rexW)) return makeFallbackByte(buf, offset);
         uint8_t modrm = buf[pos++];
-        uint8_t regIdx = ((modrm >> 3) & 7) | (rexR ? 8 : 0);
+        uint8_t regField = (modrm >> 3) & 7;
+        uint8_t regIdx = regField | (rexR ? 8 : 0);
         bool regFirst = (op & 2) != 0;
+
+        if ((op & 0xFC) == 0x88 && regField == 0) {
+            uint8_t mod = (modrm >> 6) & 3;
+            uint8_t rmField = modrm & 7;
+            if (mod == 0) {
+                if (defaultBits == 16 && rmField == 6) return makeFallbackByte(buf, offset);
+                if (defaultBits != 16 && rmField == 5) return makeFallbackByte(buf, offset);
+            }
+        }
+
         const char* mnem = "mov";
         if ((op & 0xF8) == 0x30) mnem = "xor";
         else if ((op & 0xF8) == 0x38) mnem = "cmp";
