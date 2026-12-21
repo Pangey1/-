@@ -1,3 +1,4 @@
+#include <windows.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -5,6 +6,8 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+
+#define IDR_NASM_BIN 101
 
 struct Instruction {
     size_t offset;
@@ -25,7 +28,6 @@ static const char* reg32Name(uint8_t r) {
     static const char* names[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
     return names[r & 7];
 }
-
 static const char* reg64Name(uint8_t r) {
     static const char* names[16] = {
         "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -33,6 +35,7 @@ static const char* reg64Name(uint8_t r) {
     };
     return names[r & 15];
 }
+
 static const char* reg8Name(uint8_t r, bool hasRex) {
     if (!hasRex) {
         static const char* names[8] = {"al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"};
@@ -101,6 +104,14 @@ static std::string formatSignedHex8(int8_t val) {
     return formatHex(static_cast<uint8_t>(val));
 }
 
+static std::string formatSignedHex32(int32_t val) {
+    if (val < 0) {
+        uint32_t mag = static_cast<uint32_t>(-(static_cast<int64_t>(val)));
+        return "-" + formatHex(mag);
+    }
+    return "+" + formatHex(static_cast<uint32_t>(val));
+}
+
 static std::string formatBytesDb(const std::vector<uint8_t>& buf, size_t start, size_t count) {
     std::string out = "db ";
     for (size_t i = 0; i < count && (start + i) < buf.size(); ++i) {
@@ -119,8 +130,8 @@ static const char* sizeKeyword(int opSize) {
     return "dword";
 }
 
-static const char* getSizedReg(uint8_t idx, int opSize, int bits) {
-    if (opSize == 8) return reg8Name(idx, bits == 64);
+static const char* getSizedReg(uint8_t idx, int opSize, bool hasRex) {
+    if (opSize == 8) return reg8Name(idx, hasRex);
     if (opSize == 16) return reg16Name(idx);
     if (opSize == 64) return reg64Name(idx);
     return reg32Name(idx);
@@ -161,12 +172,11 @@ static std::string parseRM16(const std::vector<uint8_t>& buf, size_t& pos, uint8
     if (withSizePrefix) return std::string(sizeKeyword(opSize)) + " " + mem;
     return mem;
 }
-
-static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uint8_t modrm, int bits, int opSize, bool rexB, bool rexX, bool withSizePrefix) {
+static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uint8_t modrm, int bits, int opSize, bool hasRex, bool rexB, bool rexX, bool withSizePrefix) {
     uint8_t mod = (modrm >> 6) & 3;
     uint8_t rm = (modrm & 7) | (rexB ? 8 : 0);
     if (mod == 3) {
-        return getSizedReg(rm, opSize, bits);
+        return getSizedReg(rm, opSize, hasRex);
     }
     uint8_t rmLow = modrm & 7;
     std::string mem = "[";
@@ -179,10 +189,15 @@ static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uin
     if (!hasSib) {
         if (mod == 0 && rmLow == 5) {
             if (pos + 4 > buf.size()) return "";
+            int32_t sdisp = static_cast<int32_t>(readU32(buf, pos));
             uint32_t disp = readU32(buf, pos);
             pos += 4;
-            if (bits == 64) mem += "rel " + formatHex(disp);
-            else mem += formatHex(disp);
+            if (bits == 64) {
+                if (sdisp < 0) mem += "rel -" + formatHex(static_cast<uint32_t>(-(static_cast<int64_t>(sdisp))));
+                else mem += "rel " + formatHex(disp);
+            } else {
+                mem += formatHex(disp);
+            }
         } else {
             mem += (bits == 64) ? reg64Name(rm) : reg32Name(rm);
         }
@@ -191,10 +206,11 @@ static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uin
         uint8_t index = ((sib >> 3) & 7) | (rexX ? 8 : 0);
         uint8_t base = (sib & 7) | (rexB ? 8 : 0);
         bool hasBase = !(mod == 0 && (sib & 7) == 5);
+        bool hasIndex = (((sib >> 3) & 7) != 4 || rexX) && (index != 4);
         if (hasBase) {
             mem += (bits == 64) ? reg64Name(base) : reg32Name(base);
         }
-        if ((sib & 7) != 4 || rexX) {
+        if (hasIndex) {
             if (hasBase) mem += "+";
             mem += (bits == 64) ? reg64Name(index) : reg32Name(index);
             if (scale > 1) {
@@ -205,10 +221,16 @@ static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uin
         }
         if (!hasBase) {
             if (pos + 4 > buf.size()) return "";
+            int32_t sdisp = static_cast<int32_t>(readU32(buf, pos));
             uint32_t disp = readU32(buf, pos);
             pos += 4;
-            if (hasBase || ((sib & 7) != 4 || rexX)) mem += "+";
-            mem += formatHex(disp);
+            if (bits == 64) {
+                if (!hasIndex) return "";
+                mem += formatSignedHex32(sdisp);
+            } else {
+                if (hasIndex) mem += "+";
+                mem += formatHex(disp);
+            }
         }
     }
     if (mod == 1) {
@@ -223,7 +245,8 @@ static std::string parseRM3264(const std::vector<uint8_t>& buf, size_t& pos, uin
         uint32_t disp = readU32(buf, pos);
         pos += 4;
         if (sdisp >= -128 && sdisp <= 127) return "";
-        mem += "+" + formatHex(disp);
+        if (bits == 64) mem += formatSignedHex32(sdisp);
+        else mem += "+" + formatHex(disp);
     }
     mem += "]";
     if (withSizePrefix) return std::string(sizeKeyword(opSize)) + " " + mem;
@@ -303,7 +326,6 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
 
     bool noPrefix = (!prefix66 && !prefix67 && !hasRex);
     uint8_t op = buf[pos++];
-
     if (noPrefix) {
         if (op == 0x90) { ins.length = pos - offset; ins.text = "nop"; return ins; }
         if (op == 0xC3) { ins.length = pos - offset; ins.text = "ret"; return ins; }
@@ -343,6 +365,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
             return ins;
         }
     }
+
     if (!prefix67 && !hasRex && op == 0x68) {
         size_t immBytes = (opSize == 16) ? 2 : 4;
         if (pos + immBytes <= maxCodeEnd) {
@@ -381,7 +404,6 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
         if (op == 0x1E) { ins.length = pos - offset; ins.text = "push ds"; return ins; }
         if (op == 0x1F) { ins.length = pos - offset; ins.text = "pop ds"; return ins; }
     }
-
     if (defaultBits != 64 && !prefix67) {
         if (op >= 0x40 && op <= 0x47) {
             ins.length = pos - offset;
@@ -429,7 +451,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
         int sz = (op == 0x80) ? 8 : opSize;
         std::string dst = (defaultBits == 16)
             ? parseRM16(buf, pos, modrm, sz, true)
-            : parseRM3264(buf, pos, modrm, defaultBits, sz, rexB, rexX, true);
+            : parseRM3264(buf, pos, modrm, defaultBits, sz, hasRex, rexB, rexX, true);
         if (!dst.empty()) {
             if (op == 0x80 || op == 0x83) {
                 if (pos < maxCodeEnd) {
@@ -459,7 +481,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
         uint8_t regIdx = ((modrm >> 3) & 7) | (rexR ? 8 : 0);
         std::string src = (defaultBits == 16)
             ? parseRM16(buf, pos, modrm, opSize, true)
-            : parseRM3264(buf, pos, modrm, defaultBits, opSize, rexB, rexX, true);
+            : parseRM3264(buf, pos, modrm, defaultBits, opSize, hasRex, rexB, rexX, true);
         if (!src.empty()) {
             if (op == 0x6B && pos < maxCodeEnd) {
                 int8_t imm8 = static_cast<int8_t>(buf[pos++]);
@@ -486,7 +508,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
             ins.length = pos - offset;
             ins.hasTarget = true;
             ins.isShortJump = true;
-            ins.mnemonic = "jmp short";
+            ins.mnemonic = "jmp";
             ins.targetOffset = static_cast<size_t>(target);
             return ins;
         }
@@ -499,7 +521,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
             ins.length = pos - offset;
             ins.hasTarget = true;
             ins.isShortJump = true;
-            ins.mnemonic = std::string(jccName(op - 0x70)) + " short";
+            ins.mnemonic = std::string(jccName(op - 0x70));
             ins.targetOffset = static_cast<size_t>(target);
             return ins;
         }
@@ -508,7 +530,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
     if (noPrefix && op == 0xE2 && pos < maxCodeEnd) {
         int8_t rel = static_cast<int8_t>(buf[pos++]);
         intptr_t target = static_cast<intptr_t>(pos) + rel;
-        if (target >= 0 && static_cast<size_t>(target) <= maxCodeEnd) {
+        if (rel >= -100 && rel <= 100 && target >= 0 && static_cast<size_t>(target) <= maxCodeEnd) {
             ins.length = pos - offset;
             ins.hasTarget = true;
             ins.isShortJump = true;
@@ -558,13 +580,12 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
             }
         }
     }
-
     if (op == 0x8D && pos < maxCodeEnd && !prefix67) {
         uint8_t modrm = buf[pos++];
         uint8_t regIdx = ((modrm >> 3) & 7) | (rexR ? 8 : 0);
         std::string src = (defaultBits == 16)
             ? parseRM16(buf, pos, modrm, opSize, false)
-            : parseRM3264(buf, pos, modrm, defaultBits, opSize, rexB, rexX, false);
+            : parseRM3264(buf, pos, modrm, defaultBits, opSize, hasRex, rexB, rexX, false);
         if (!src.empty() && ((modrm >> 6) & 3) != 3 && pos <= maxCodeEnd) {
             ins.length = pos - offset;
             ins.text = std::string("lea ") + makeRegName(regIdx, opSize, hasRex) + ", " + src;
@@ -579,7 +600,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
             int sz = (op == 0xC6) ? 8 : opSize;
             std::string dst = (defaultBits == 16)
                 ? parseRM16(buf, pos, modrm, sz, true)
-                : parseRM3264(buf, pos, modrm, defaultBits, sz, rexB, rexX, true);
+                : parseRM3264(buf, pos, modrm, defaultBits, sz, hasRex, rexB, rexX, true);
             size_t immBytes = (op == 0xC6) ? 1 : ((opSize == 16) ? 2 : 4);
             if (!dst.empty() && pos + immBytes <= maxCodeEnd) {
                 uint32_t imm = 0;
@@ -630,7 +651,7 @@ static Instruction decodeOne(const std::vector<uint8_t>& buf, size_t offset, int
         int sz = isWord ? opSize : 8;
         std::string rmOp = (defaultBits == 16)
             ? parseRM16(buf, pos, modrm, sz, false)
-            : parseRM3264(buf, pos, modrm, defaultBits, sz, rexB, rexX, false);
+            : parseRM3264(buf, pos, modrm, defaultBits, sz, hasRex, rexB, rexX, false);
         if (!rmOp.empty() && pos <= maxCodeEnd) {
             const char* rName = makeRegName(regIdx, sz, hasRex);
             ins.length = pos - offset;
@@ -671,6 +692,88 @@ static std::string makeOutPath(const std::string& inPath) {
     return inPath + ".asm";
 }
 
+static std::string getFileNameOnly(const std::string& path) {
+    size_t slash = path.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        return path.substr(slash + 1);
+    }
+    return path;
+}
+
+static std::string getDirOnly(const std::string& path) {
+    size_t slash = path.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        return path.substr(0, slash + 1);
+    }
+    return "";
+}
+
+static std::string getLowerExt(const std::string& path) {
+    size_t dot = path.find_last_of('.');
+    size_t slash = path.find_last_of("\\/");
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
+        return "";
+    }
+    std::string ext = path.substr(dot);
+    for (size_t i = 0; i < ext.size(); ++i) {
+        if (ext[i] >= 'A' && ext[i] <= 'Z') {
+            ext[i] = static_cast<char>(ext[i] - 'A' + 'a');
+        }
+    }
+    return ext;
+}
+
+static bool isRawDataFile(const std::vector<uint8_t>& data, const std::string& path) {
+    if (data.size() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return true;
+    if (data.size() >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') return true;
+    if (data.size() >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8') return true;
+    if (data.size() >= 2 && data[0] == 'B' && data[1] == 'M') return true;
+    if (data.size() >= 4 && data[0] == 0x00 && data[1] == 0x00 && (data[2] == 0x01 || data[2] == 0x02) && data[3] == 0x00) return true;
+    if (data.size() >= 4 && data[0] == 'P' && data[1] == 'K' && data[2] == 0x03 && data[3] == 0x04) return true;
+    if (data.size() >= 6 && data[0] == '7' && data[1] == 'z' && data[2] == 0xBC && data[3] == 0xAF) return true;
+    if (data.size() >= 4 && data[0] == 'R' && data[1] == 'a' && data[2] == 'r' && data[3] == '!') return true;
+    if (data.size() >= 4 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F') return true;
+    if (data.size() >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') return true;
+    if (data.size() >= 4 && data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3) return true;
+
+    std::string ext = getLowerExt(path);
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" ||
+        ext == ".gif" || ext == ".ico" || ext == ".webp" || ext == ".tga" ||
+        ext == ".zip" || ext == ".7z" || ext == ".rar" || ext == ".iso" ||
+        ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".mp4" ||
+        ext == ".avi" || ext == ".mkv" || ext == ".pdf" || ext == ".txt") {
+        return true;
+    }
+    return false;
+}
+
+static bool extractEmbeddedNasm(const std::string& targetPath) {
+    HMODULE hMod = GetModuleHandleA(NULL);
+    HRSRC hRes = FindResourceA(hMod, MAKEINTRESOURCEA(IDR_NASM_BIN), RT_RCDATA);
+    if (!hRes) return false;
+    DWORD resSize = SizeofResource(hMod, hRes);
+    if (resSize == 0) return false;
+    HGLOBAL hData = LoadResource(hMod, hRes);
+    if (!hData) return false;
+    const void* pData = LockResource(hData);
+    if (!pData) return false;
+
+    FILE* out = std::fopen(targetPath.c_str(), "wb");
+    if (!out) return false;
+    size_t written = std::fwrite(pData, 1, static_cast<size_t>(resSize), out);
+    std::fclose(out);
+    return (written == static_cast<size_t>(resSize));
+}
+
+static void waitBeforeExit() {
+    std::printf("\nPress Enter to exit...");
+    std::fflush(stdout);
+    int ch = std::getchar();
+    while (ch != '\n' && ch != EOF) {
+        ch = std::getchar();
+    }
+}
+
 static int detectBitness(const std::vector<uint8_t>& data) {
     if (data.size() >= 0x40 && data[0] == 'M' && data[1] == 'Z') {
         uint32_t peOff = readU32(data, 0x3C);
@@ -704,7 +807,6 @@ static int detectBitness(const std::vector<uint8_t>& data) {
     if (score32 >= 4) return 32;
     return 16;
 }
-
 int main(int argc, char* argv[]) {
     std::string inPath;
     int forcedBits = 0;
@@ -732,6 +834,7 @@ int main(int argc, char* argv[]) {
     FILE* f = std::fopen(inPath.c_str(), "rb");
     if (!f) {
         std::printf("Error: cannot open %s\n", inPath.c_str());
+        waitBeforeExit();
         return 1;
     }
 
@@ -742,6 +845,7 @@ int main(int argc, char* argv[]) {
     if (fileSize <= 0 || fileSize > 67108864) {
         std::fclose(f);
         std::printf("Error: invalid file size\n");
+        waitBeforeExit();
         return 1;
     }
 
@@ -750,155 +854,251 @@ int main(int argc, char* argv[]) {
     std::fclose(f);
     if (readCount != data.size()) return 1;
 
+    bool rawDataMode = (forcedBits == 0) && isRawDataFile(data, inPath);
     int bits = (forcedBits == 16 || forcedBits == 32 || forcedBits == 64)
         ? forcedBits
-        : detectBitness(data);
-
-    bool hasOrg = false;
-    uint32_t orgAddr = 0x100;
-    size_t codeStart = 0;
-    size_t codeEnd = data.size();
-
-    if (bits == 16) {
-        hasOrg = true;
-        if (data.size() == 512 && data[510] == 0x55 && data[511] == 0xAA) {
-            orgAddr = 0x7C00;
-        } else {
-            orgAddr = 0x100;
-        }
-    }
-
-    std::vector<bool> isAsciiData(data.size(), false);
-    for (size_t i = 0; i < data.size();) {
-        if (isPrintableAscii(data[i])) {
-            size_t j = i;
-            while (j < data.size() && isPrintableAscii(data[j])) j++;
-            if (j - i >= 5) {
-                for (size_t k = i; k < j; ++k) isAsciiData[k] = true;
-            }
-            i = j;
-        } else {
-            i++;
-        }
-    }
-
-    std::vector<Instruction> instructions;
-    std::vector<bool> validBoundary(data.size() + 1, false);
-    std::vector<bool> labelNeeded(data.size() + 1, false);
-
-    size_t cursor = codeStart;
-    while (cursor < codeEnd) {
-        validBoundary[cursor] = true;
-        if (isAsciiData[cursor]) {
-            size_t endStr = cursor;
-            while (endStr < codeEnd && isAsciiData[endStr]) endStr++;
-            Instruction ins;
-            ins.offset = cursor;
-            ins.length = endStr - cursor;
-            ins.hasTarget = false;
-            ins.targetOffset = 0;
-            ins.isShortJump = false;
-            std::string s = "db ";
-            bool inQuotes = false;
-            bool firstPart = true;
-            for (size_t k = cursor; k < endStr; ++k) {
-                if (data[k] == '\'') {
-                    if (inQuotes) {
-                        s += "'";
-                        inQuotes = false;
-                    }
-                    if (!firstPart) s += ", ";
-                    s += "0x27";
-                    firstPart = false;
-                } else {
-                    if (!inQuotes) {
-                        if (!firstPart) s += ", ";
-                        s += "'";
-                        inQuotes = true;
-                        firstPart = false;
-                    }
-                    s += static_cast<char>(data[k]);
-                }
-            }
-            if (inQuotes) s += "'";
-            ins.text = s;
-            instructions.push_back(ins);
-            cursor = endStr;
-            continue;
-        }
-
-        Instruction ins = decodeOne(data, cursor, bits, codeEnd);
-        if (ins.length == 0) ins.length = 1;
-        instructions.push_back(ins);
-        cursor += ins.length;
-    }
-    validBoundary[codeEnd] = true;
-
-    for (size_t i = 0; i < instructions.size(); ++i) {
-        if (instructions[i].hasTarget) {
-            size_t tgt = instructions[i].targetOffset;
-            if (tgt <= codeEnd && validBoundary[tgt]) {
-                labelNeeded[tgt] = true;
-            } else {
-                instructions[i].hasTarget = false;
-                instructions[i].text = formatBytesDb(data, instructions[i].offset, instructions[i].length);
-            }
-        }
-    }
+        : (rawDataMode ? 16 : detectBitness(data));
 
     std::string outPath = makeOutPath(inPath);
     FILE* out = std::fopen(outPath.c_str(), "wb");
     if (!out) {
         std::printf("Error: cannot write %s\n", outPath.c_str());
+        waitBeforeExit();
         return 1;
     }
 
-    std::fprintf(out, "BITS %d\r\n", bits);
-    if (hasOrg) {
-        std::fprintf(out, "ORG 0x%X\r\n", orgAddr);
-    }
-    std::fprintf(out, "\r\n");
+    if (rawDataMode) {
+        std::fprintf(out, "BITS 16\r\n\r\n");
+        size_t pos = 0;
+        while (pos < data.size()) {
+            if (data[pos] == 0x00) {
+                size_t z = 1;
+                while (pos + z < data.size() && data[pos + z] == 0x00) z++;
+                if (z >= 8) {
+                    std::fprintf(out, "    times %u db 0x00\r\n", static_cast<unsigned int>(z));
+                    pos += z;
+                    continue;
+                }
+            }
+            size_t chunk = std::min<size_t>(16, data.size() - pos);
+            std::string line = formatBytesDb(data, pos, chunk);
+            std::fprintf(out, "    %s\r\n", line.c_str());
+            pos += chunk;
+        }
+    } else {
+        bool hasOrg = false;
+        uint32_t orgAddr = 0x100;
+        size_t codeStart = 0;
+        size_t codeEnd = data.size();
 
-    size_t i = 0;
-    while (i < instructions.size()) {
-        const Instruction& ins = instructions[i];
-        if (labelNeeded[ins.offset]) {
-            std::fprintf(out, "loc_%04X:\r\n", static_cast<unsigned int>(ins.offset));
+        if (bits == 16) {
+            hasOrg = true;
+            if (data.size() == 512 && data[510] == 0x55 && data[511] == 0xAA) {
+                orgAddr = 0x7C00;
+            } else {
+                orgAddr = 0x100;
+            }
         }
 
-        if (!ins.hasTarget && ins.length == 1 && data[ins.offset] == 0x00) {
-            size_t zeroRun = 1;
-            while (i + zeroRun < instructions.size() &&
-                   !instructions[i + zeroRun].hasTarget &&
-                   instructions[i + zeroRun].length == 1 &&
-                   data[instructions[i + zeroRun].offset] == 0x00 &&
-                   !labelNeeded[instructions[i + zeroRun].offset]) {
-                zeroRun++;
+        std::vector<bool> isAsciiData(data.size(), false);
+        for (size_t i = 0; i < data.size();) {
+            if (isPrintableAscii(data[i])) {
+                size_t j = i;
+                while (j < data.size() && isPrintableAscii(data[j])) j++;
+                if (j - i >= 5) {
+                    for (size_t k = i; k < j; ++k) isAsciiData[k] = true;
+                }
+                i = j;
+            } else {
+                i++;
             }
-            if (zeroRun >= 8) {
-                std::fprintf(out, "    times %u db 0x00\r\n", static_cast<unsigned int>(zeroRun));
-                i += zeroRun;
+        }
+
+        std::vector<Instruction> instructions;
+        std::vector<bool> validBoundary(data.size() + 1, false);
+        std::vector<bool> labelNeeded(data.size() + 1, false);
+
+        size_t cursor = codeStart;
+        while (cursor < codeEnd) {
+            validBoundary[cursor] = true;
+            if (isAsciiData[cursor]) {
+                size_t endStr = cursor;
+                while (endStr < codeEnd && isAsciiData[endStr]) endStr++;
+                Instruction ins;
+                ins.offset = cursor;
+                ins.length = endStr - cursor;
+                ins.hasTarget = false;
+                ins.targetOffset = 0;
+                ins.isShortJump = false;
+                std::string s = "db ";
+                bool inQuotes = false;
+                bool firstPart = true;
+                for (size_t k = cursor; k < endStr; ++k) {
+                    if (data[k] == '\'') {
+                        if (inQuotes) {
+                            s += "'";
+                            inQuotes = false;
+                        }
+                        if (!firstPart) s += ", ";
+                        s += "0x27";
+                        firstPart = false;
+                    } else {
+                        if (!inQuotes) {
+                            if (!firstPart) s += ", ";
+                            s += "'";
+                            inQuotes = true;
+                            firstPart = false;
+                        }
+                        s += static_cast<char>(data[k]);
+                    }
+                }
+                if (inQuotes) s += "'";
+                ins.text = s;
+                instructions.push_back(ins);
+                cursor = endStr;
                 continue;
             }
+
+            Instruction ins = decodeOne(data, cursor, bits, codeEnd);
+            if (ins.length == 0) ins.length = 1;
+            instructions.push_back(ins);
+            cursor += ins.length;
+        }
+        validBoundary[codeEnd] = true;
+
+        for (size_t i = 0; i < instructions.size(); ++i) {
+            if (instructions[i].hasTarget) {
+                size_t tgt = instructions[i].targetOffset;
+                if (tgt <= codeEnd && validBoundary[tgt]) {
+                    labelNeeded[tgt] = true;
+                } else {
+                    instructions[i].hasTarget = false;
+                    instructions[i].text = formatBytesDb(data, instructions[i].offset, instructions[i].length);
+                }
+            }
         }
 
-        if (ins.hasTarget) {
-            char line[128];
-            std::snprintf(line, sizeof(line), "    %s loc_%04X\r\n",
-                          ins.mnemonic.c_str(),
-                          static_cast<unsigned int>(ins.targetOffset));
-            std::fputs(line, out);
-        } else {
-            std::fprintf(out, "    %s\r\n", ins.text.c_str());
+        std::fprintf(out, "BITS %d\r\n", bits);
+        if (hasOrg) {
+            std::fprintf(out, "ORG 0x%X\r\n", orgAddr);
         }
-        i++;
-    }
+        std::fprintf(out, "\r\n");
 
-    if (labelNeeded[codeEnd]) {
-        std::fprintf(out, "loc_%04X:\r\n", static_cast<unsigned int>(codeEnd));
+        size_t i = 0;
+        while (i < instructions.size()) {
+            const Instruction& ins = instructions[i];
+            if (labelNeeded[ins.offset]) {
+                std::fprintf(out, "loc_%04X:\r\n", static_cast<unsigned int>(ins.offset));
+            }
+
+            if (!ins.hasTarget && ins.length == 1 && data[ins.offset] == 0x00) {
+                size_t zeroRun = 1;
+                while (i + zeroRun < instructions.size() &&
+                       !instructions[i + zeroRun].hasTarget &&
+                       instructions[i + zeroRun].length == 1 &&
+                       data[instructions[i + zeroRun].offset] == 0x00 &&
+                       !labelNeeded[instructions[i + zeroRun].offset]) {
+                    zeroRun++;
+                }
+                if (zeroRun >= 8) {
+                    std::fprintf(out, "    times %u db 0x00\r\n", static_cast<unsigned int>(zeroRun));
+                    i += zeroRun;
+                    continue;
+                }
+            }
+
+            if (ins.hasTarget) {
+                char line[128];
+                std::snprintf(line, sizeof(line), "    %s loc_%04X\r\n",
+                              ins.mnemonic.c_str(),
+                              static_cast<unsigned int>(ins.targetOffset));
+                std::fputs(line, out);
+            } else {
+                std::fprintf(out, "    %s\r\n", ins.text.c_str());
+            }
+            i++;
+        }
+
+        if (labelNeeded[codeEnd]) {
+            std::fprintf(out, "loc_%04X:\r\n", static_cast<unsigned int>(codeEnd));
+        }
     }
 
     std::fclose(out);
-    std::printf("Detected: %d-bit\nSaved: %s\n", bits, outPath.c_str());
+
+    std::printf("\n========================================\n");
+    std::printf("Success!\n");
+    std::printf("Original file : %s (%u bytes)\n", getFileNameOnly(inPath).c_str(), static_cast<unsigned int>(data.size()));
+    if (rawDataMode) {
+        std::printf("Mode          : Raw Data / Media (Exact Byte-for-Byte)\n");
+    } else {
+        std::printf("Architecture  : %d-bit Code\n", bits);
+    }
+    std::printf("Saved ASM     : %s\n", outPath.c_str());
+    std::printf("========================================\n\n");
+
+    std::printf("Create build.bat for NASM rebuild? (y/n): ");
+    std::fflush(stdout);
+    char ansBuf[32];
+    if (std::fgets(ansBuf, sizeof(ansBuf), stdin)) {
+        if (ansBuf[0] == 'y' || ansBuf[0] == 'Y') {
+            std::string dir = getDirOnly(outPath);
+            std::string batPath = dir + "build.bat";
+            std::string asmFile = getFileNameOnly(outPath);
+            std::string origFile = getFileNameOnly(inPath);
+            std::string outRebuilt = "rebuilt_" + origFile;
+            const char* fmt = "bin";
+            if (!rawDataMode) {
+                if (bits == 32) {
+                    fmt = "win32";
+                    outRebuilt += ".obj";
+                } else if (bits == 64) {
+                    fmt = "win64";
+                    outRebuilt += ".obj";
+                }
+            }
+            FILE* bat = std::fopen(batPath.c_str(), "wb");
+            if (bat) {
+                std::fprintf(bat, "@echo off\r\n");
+                std::fprintf(bat, "set NASM_CMD=nasm.exe\r\n");
+                std::fprintf(bat, "if exist \"%%~dp0nasm.exe\" set NASM_CMD=\"%%~dp0nasm.exe\"\r\n");
+                std::fprintf(bat, "where nasm.exe >nul 2>nul\r\n");
+                std::fprintf(bat, "if errorlevel 1 if not exist \"%%~dp0nasm.exe\" (\r\n");
+                std::fprintf(bat, "    echo [ERROR] nasm.exe not found! Put nasm.exe next to build.bat or add to PATH.\r\n");
+                std::fprintf(bat, "    pause\r\n");
+                std::fprintf(bat, "    exit /b 1\r\n");
+                std::fprintf(bat, ")\r\n");
+                std::fprintf(bat, "echo Original file: %s\r\n", origFile.c_str());
+                std::fprintf(bat, "echo Assembling %s...\r\n", asmFile.c_str());
+                std::fprintf(bat, "%%NASM_CMD%% -f %s \"%%~dp0%s\" -o \"%%~dp0%s\"\r\n", fmt, asmFile.c_str(), outRebuilt.c_str());
+                std::fprintf(bat, "if errorlevel 1 (\r\n");
+                std::fprintf(bat, "    echo [FAILED] Build failed with errors.\r\n");
+                std::fprintf(bat, ") else (\r\n");
+                std::fprintf(bat, "    echo [OK] Built: %s\r\n", outRebuilt.c_str());
+                std::fprintf(bat, ")\r\n");
+                std::fprintf(bat, "pause\r\n");
+                std::fclose(bat);
+                std::printf("Created: %s\n", batPath.c_str());
+
+                std::printf("Extract embedded nasm.exe next to build.bat? (y/n): ");
+                std::fflush(stdout);
+                char nasmAns[32];
+                if (std::fgets(nasmAns, sizeof(nasmAns), stdin)) {
+                    if (nasmAns[0] == 'y' || nasmAns[0] == 'Y') {
+                        std::string nasmOut = dir + "nasm.exe";
+                        if (extractEmbeddedNasm(nasmOut)) {
+                            std::printf("Extracted: %s\n", nasmOut.c_str());
+                        } else {
+                            std::printf("Warning: embedded nasm.exe resource not found.\n");
+                        }
+                    }
+                }
+            } else {
+                std::printf("Error: cannot create %s\n", batPath.c_str());
+            }
+        }
+    }
+
+    waitBeforeExit();
     return 0;
 }
